@@ -4,8 +4,10 @@ et mises en cache localement une fois par édition)."""
 from __future__ import annotations
 
 import difflib
+import json
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import geopandas as gpd
@@ -134,6 +136,66 @@ def resolve(kind: str, code_ou_nom: str) -> Territoire:
 
     geometry = row_gdf.iloc[0].geometry
     return Territoire(label=f"{nom} ({code})", geometry=geometry, bbox=geometry.bounds)
+
+
+ZONE_DATA_DIR = Path(__file__).parent / "zone_picker" / "frontend" / "data"
+ZONE_DATA_SCALE = 10_000  # cf. scripts/build_zone_data.py
+
+
+@lru_cache(maxsize=None)
+def _zone_rows(name: str) -> dict:
+    rows = json.loads((ZONE_DATA_DIR / name).read_text(encoding="utf-8"))
+    return {r[0]: r for r in rows}
+
+
+def _zone_bbox(kind: str, code: str) -> tuple[float, float, float, float]:
+    """Emprise d'une zone d'après les contours simplifiés embarqués pour la carte."""
+    if kind == "commune":
+        entry = _zone_rows("communes_index.json").get(code)
+        if entry is None:
+            raise ValueError(f"Commune {code!r} inconnue")
+        row = _zone_rows(f"communes/{entry[2]}.json").get(code)
+    else:
+        row = _zone_rows(f"{kind}s.json").get(code)
+    if row is None:
+        raise ValueError(f"{kind} {code!r} inconnu")
+    rings = row[3] if row[2] == "P" else [ring for poly in row[3] for ring in poly]
+    xs, ys = [], []
+    for ring in rings:
+        x = y = 0
+        for i in range(0, len(ring), 2):
+            x += ring[i]
+            y += ring[i + 1]
+            xs.append(x)
+            ys.append(y)
+    s = ZONE_DATA_SCALE
+    return min(xs) / s, min(ys) / s, max(xs) / s, max(ys) / s
+
+
+def resolve_code(kind: str, code: str) -> Territoire:
+    """Géométrie exacte d'une région / d'un département / d'une commune à partir de son
+    code INSEE, lue directement dans la couche Admin Express distante.
+
+    L'index spatial FlatGeobuf, interrogé avec l'emprise (élargie) tirée des contours
+    simplifiés embarqués, limite la lecture à quelques entités voisines, puis le filtre
+    sur le code ne garde que la bonne. Contrairement à `resolve()`, rien n'est
+    téléchargé en entier ni gardé en mémoire : sur Streamlit Cloud, charger la couche
+    communes complète dépassait la limite de RAM.
+    """
+    xmin, ymin, xmax, ymax = _zone_bbox(kind, code)
+    pad = 0.01
+    src = catalog.get_catalog("admin-express-cog")[ADMIN_LAYER_BY_KIND[kind]]
+    escaped = code.replace("'", "''")
+    gdf = pyogrio.read_dataframe(
+        src.vsi_path,
+        bbox=(xmin - pad, ymin - pad, xmax + pad, ymax + pad),
+        where=f"code_insee = '{escaped}'",
+        columns=["code_insee", "nom_officiel"],
+    )
+    if len(gdf) == 0:
+        raise ValueError(f"{kind} {code!r} introuvable dans l'édition courante d'Admin Express")
+    row = gdf.iloc[0]
+    return Territoire(label=f"{row['nom_officiel']} ({code})", geometry=row.geometry, bbox=row.geometry.bounds)
 
 
 def union(territoires: list[Territoire]) -> Territoire | None:

@@ -385,7 +385,7 @@ def territoire_from_zone():
             bb = p.get("bb") or {}
             parts.append(territoire.from_bbox(float(bb["xmin"]), float(bb["ymin"]), float(bb["xmax"]), float(bb["ymax"])))
         elif kind in ("region", "departement", "commune"):
-            parts.append(territoire.resolve(kind, str(p.get("code", ""))))
+            parts.append(territoire.resolve_code(kind, str(p.get("code", ""))))
     return territoire.union(parts)
 
 

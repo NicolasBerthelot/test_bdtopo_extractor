@@ -1,0 +1,5 @@
+# Streamlit Community Cloud lit ce fichier en priorité sur pyproject.toml : les
+# dépendances restent déclarées dans pyproject.toml, installé ici en mode éditable.
+# (Sans ce fichier, Cloud passe par Poetry, dont le poetry.lock généré au premier
+# démarrage bloque toute installation dès que pyproject.toml change.)
+-e .
