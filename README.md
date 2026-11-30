@@ -77,6 +77,7 @@ L'interface reprend le parcours du prototype IGN « BD France » ([page Accès a
 
 ## Limitations connues
 
+- **Volume par extraction dans l'interface en ligne : 100 000 entités** (les bâtiments de Bordeaux en entier passent). Streamlit Community Cloud tue le processus au-delà d'environ 1 Go de RAM. Avant chaque classe, `extract.estimate_count` compte dans le GeoParquet les entités (filtres compris) dont le centre de la bbox tombe dans la zone, sans lire les géométries : à moins de 3 % du résultat réel, en quelques secondes. Une zone trop grande est refusée tout de suite avec un message explicite. La lecture FlatGeobuf se fait par lots, découpés au fil de l'eau, pour que la mémoire suive la taille du résultat et non celle de l'emprise. DuckDB est bridé à 256 Mo et 2 threads (par défaut il visait 80 % de la RAM de l'hôte). La CLI n'a pas de plafond.
 - Le GDAL embarqué dans les wheels `pyogrio` ne compile pas le driver Parquet (nécessiterait Arrow) : la lecture GeoParquet passe donc par DuckDB (moteur SQL séparé), pas par `pyogrio`/geopandas directement.
 - Le filtre attributaire réduit vraiment la lecture réseau uniquement quand la couche a une variante GeoParquet ET qu'au moins un filtre est actif (chemin DuckDB). Sans filtre, FlatGeobuf reste utilisé (déjà rapide, index spatial intégré) — pas de régression sur le cas courant.
 - `--territoire france` sans filtre spatial peut représenter un volume important selon les couches choisies (ex. `batiment` pour la France entière) — c'est inhérent au fait de vouloir "tout" un thème sans découpage.

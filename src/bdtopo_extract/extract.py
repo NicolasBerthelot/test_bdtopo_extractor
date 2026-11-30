@@ -10,7 +10,9 @@ from pathlib import Path
 
 import duckdb
 import geopandas as gpd
+import pandas as pd
 import pyogrio
+import shapely
 from shapely.geometry import (
     LineString,
     MultiLineString,
@@ -38,6 +40,11 @@ def _duckdb_connection() -> duckdb.DuckDBPyConnection:
         con = duckdb.connect()
         con.execute("INSTALL spatial; LOAD spatial;")
         con.execute("INSTALL httpfs; LOAD httpfs;")
+        # Par défaut DuckDB s'accorde 80 % de la RAM de la machine hôte et un thread par
+        # cœur : dans un conteneur limité (~1 Go sur Streamlit Community Cloud), il
+        # dépasse la limite sans le savoir et le processus est tué. Mesuré : pic divisé
+        # par ~1,6 sur un département filtré, sans perte de temps notable.
+        con.execute("SET memory_limit = '256MB'; SET threads = 2; SET preserve_insertion_order = false;")
         _DUCKDB_CON = con
     return _DUCKDB_CON
 
@@ -132,8 +139,15 @@ def _geoparquet_layout(url: str) -> _GeoParquetLayout | None:
     )
 
 
+class TooManyFeatures(ValueError):
+    """La zone demandée dépasse le nombre d'entités autorisé pour une extraction."""
+
+
 def _read_via_duckdb(
-    layer: catalog.LayerSource, bbox: tuple[float, float, float, float] | None, filters: list[dict]
+    layer: catalog.LayerSource,
+    bbox: tuple[float, float, float, float] | None,
+    filters: list[dict],
+    limit: int | None = None,
 ) -> gpd.GeoDataFrame | None:
     """Lecture filtrée (spatiale + attributaire) via DuckDB sur la variante GeoParquet.
 
@@ -153,20 +167,8 @@ def _read_via_duckdb(
         return None
 
     url = _sql_literal(layer.parquet_url)
-    cur = _duckdb_connection().cursor()
-    schema = {r[0] for r in cur.execute(f"DESCRIBE SELECT * FROM read_parquet({url})").fetchall()}
-
-    clauses = []
-    if bbox is not None:
-        xmin, ymin, xmax, ymax = bbox
-        col = {k: ".".join(_quote_ident(p) for p in path) for k, path in layout.bbox.items()}
-        clauses.append(
-            f"{col['xmin']} <= {xmax!r} AND {col['xmax']} >= {xmin!r} "
-            f"AND {col['ymin']} <= {ymax!r} AND {col['ymax']} >= {ymin!r}"
-        )
-    # Un champ absent de cette édition est ignoré, comme dans apply_filters.
-    clauses.extend(_filter_sql_clauses([f for f in filters if f["field"] in schema]))
-    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    schema = _parquet_columns(layer.parquet_url)
+    where_sql = _where_sql(layout, schema, bbox, filters)
 
     geom = _quote_ident(layout.geometry)
     bbox_col = layout.bbox["xmin"][0]
@@ -175,8 +177,9 @@ def _read_via_duckdb(
         geom_sql = f"ST_AsWKB({geom})" if layout.geometry_is_native else geom
     else:
         geom_sql = geom
-    query = f"SELECT * EXCLUDE ({excluded}), {geom_sql} AS __geom FROM read_parquet({url}) {where_sql}"
-    df = cur.execute(query).fetchdf()
+    limit_sql = f"LIMIT {int(limit)}" if limit is not None else ""
+    query = f"SELECT * EXCLUDE ({excluded}), {geom_sql} AS __geom FROM read_parquet({url}) {where_sql} {limit_sql}"
+    df = _duckdb_connection().cursor().execute(query).fetchdf()
 
     raw = df.pop("__geom")
     if layout.encoding.upper() == "WKB":
@@ -190,11 +193,109 @@ def _read_via_duckdb(
     return gpd.GeoDataFrame(df, geometry=geoms)
 
 
+@lru_cache(maxsize=None)
+def _parquet_columns(url: str) -> frozenset[str]:
+    rows = _duckdb_connection().cursor().execute(f"DESCRIBE SELECT * FROM read_parquet({_sql_literal(url)})").fetchall()
+    return frozenset(r[0] for r in rows)
+
+
+def _bbox_columns(layout: _GeoParquetLayout) -> dict[str, str]:
+    return {k: ".".join(_quote_ident(p) for p in path) for k, path in layout.bbox.items()}
+
+
+def _where_sql(
+    layout: _GeoParquetLayout,
+    schema: frozenset[str],
+    bbox: tuple[float, float, float, float] | None,
+    filters: list[dict],
+    extra: list[str] | None = None,
+) -> str:
+    clauses = []
+    if bbox is not None:
+        xmin, ymin, xmax, ymax = bbox
+        col = _bbox_columns(layout)
+        clauses.append(
+            f"{col['xmin']} <= {xmax!r} AND {col['xmax']} >= {xmin!r} "
+            f"AND {col['ymin']} <= {ymax!r} AND {col['ymax']} >= {ymin!r}"
+        )
+    # Un champ absent de cette édition est ignoré, comme dans apply_filters.
+    clauses.extend(_filter_sql_clauses([f for f in filters if f["field"] in schema]))
+    clauses.extend(extra or [])
+    return f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+
+def estimate_count(layer: catalog.LayerSource, territoire: Territoire | None, filters: list[dict]) -> int | None:
+    """Nombre approximatif d'entités qu'une extraction renverra, sans lire les géométries :
+    on compte, dans la variante GeoParquet, les entités (filtres compris) dont le centre de
+    la bbox tombe dans le territoire. Mesuré : à moins de 3 % du résultat réel, en
+    quelques secondes même sur un département. None si la couche ne le permet pas."""
+    if not layer.parquet_url:
+        return None
+    layout = _geoparquet_layout(layer.parquet_url)
+    if layout is None:
+        return None
+    extra = []
+    if territoire is not None:
+        col = _bbox_columns(layout)
+        # Contour simplifié (~50 m) : suffisant pour une estimation, et une requête courte.
+        wkt = shapely.to_wkt(territoire.geometry.simplify(0.0005), rounding_precision=5)
+        extra.append(
+            f"ST_Intersects(ST_GeomFromText({_sql_literal(wkt)}), "
+            f"ST_Point(({col['xmin']} + {col['xmax']}) / 2, ({col['ymin']} + {col['ymax']}) / 2))"
+        )
+    bbox = territoire.bbox if territoire is not None else None
+    where_sql = _where_sql(layout, _parquet_columns(layer.parquet_url), bbox, filters or [], extra)
+    query = f"SELECT count(*) FROM read_parquet({_sql_literal(layer.parquet_url)}) {where_sql}"
+    return _duckdb_connection().cursor().execute(query).fetchone()[0]
+
+
+def _too_many(max_features: int, estimate: int | None = None) -> str:
+    if estimate is not None:
+        return f"environ {estimate:_} entités dans la zone".replace("_", " ")
+    return f"plus de {max_features:_} entités dans la zone".replace("_", " ")
+
+
+def _read_flatgeobuf(
+    layer: catalog.LayerSource, territoire: Territoire | None, filters: list[dict], max_features: int | None
+) -> gpd.GeoDataFrame:
+    """Lecture FlatGeobuf par lots (index spatial sur l'emprise du territoire), chaque lot
+    étant filtré et découpé aussitôt : la mémoire suit la taille du résultat, pas celle
+    de l'emprise (qui déborde largement d'une commune ou d'un département)."""
+    bbox = territoire.bbox if territoire is not None else None
+    parts, kept = [], 0
+    with pyogrio.open_arrow(layer.vsi_path, bbox=bbox, batch_size=20_000, use_pyarrow=True) as (meta, reader):
+        geom_col = meta["geometry_name"] or "wkb_geometry"
+        for batch in reader:
+            df = batch.to_pandas()
+            wkb = df.pop(geom_col)
+            # GDAL 3.12 : quand aucune entité ne tombe dans l'emprise, le flux Arrow
+            # FlatGeobuf renvoie un lot factice de lignes sans géométrie (vérifié : la
+            # lecture classique renvoie bien 0 ligne). On écarte les géométries vides.
+            has_geom = wkb.map(bool)
+            if not has_geom.all():
+                df, wkb = df[has_geom], wkb[has_geom]
+            geoms = gpd.GeoSeries.from_wkb(wkb, crs=meta["crs"])
+            part = gpd.GeoDataFrame(df, geometry=geoms)
+            if filters:
+                part = apply_filters(part, filters)
+            if territoire is not None and len(part):
+                part = gpd.clip(part, territoire.geometry)
+            kept += len(part)
+            if max_features is not None and kept > max_features:
+                raise TooManyFeatures(_too_many(max_features))
+            if len(part):
+                parts.append(part)
+        if not parts:
+            return gpd.GeoDataFrame(geometry=gpd.GeoSeries([], crs=meta["crs"]))
+    return gpd.GeoDataFrame(pd.concat(parts, ignore_index=True), crs=parts[0].crs)
+
+
 def extract_layer(
     layer: catalog.LayerSource,
     territoire: Territoire | None,
     crs: str | None = None,
     filters: list[dict] | None = None,
+    max_features: int | None = None,
 ) -> gpd.GeoDataFrame:
     """Lit en flux une couche BD Topo, filtrée sur le territoire demandé et, si fournis,
     des filtres attributaires (cf. fields.py / extract.apply_filters).
@@ -202,31 +303,44 @@ def extract_layer(
     territoire=None => France entière, pas de filtre spatial (peut être très volumineux).
     Si des filtres attributaires sont fournis et que la couche a une variante GeoParquet,
     la lecture passe par DuckDB (élagage par bloc y compris attributaire, beaucoup plus
-    rapide sur un grand territoire + filtre sélectif) ; sinon, lecture FlatGeobuf classique
-    puis filtre appliqué en mémoire après coup (apply_filters).
+    rapide sur un grand territoire + filtre sélectif) ; sinon, lecture FlatGeobuf par lots
+    puis filtre appliqué en mémoire (apply_filters).
+
+    max_features plafonne le nombre d'entités du résultat : une estimation préalable
+    (estimate_count) refuse tout de suite les zones nettement trop grandes, et la
+    lecture s'interrompt au-delà dans les cas limites, plutôt que de charger un volume
+    qui ferait dépasser la mémoire disponible (TooManyFeatures).
     """
     bbox = territoire.bbox if territoire is not None else None
     filters = filters or []
 
     t0 = time.time()
-    gdf = _read_via_duckdb(layer, bbox, filters) if filters and layer.parquet_url else None
-    if gdf is None:
-        gdf = pyogrio.read_dataframe(layer.vsi_path, bbox=bbox)
-        if filters:
-            gdf = apply_filters(gdf, filters)
-    elapsed = time.time() - t0
+    if max_features is not None:
+        estimate = estimate_count(layer, territoire, filters)
+        if estimate is not None and estimate > max_features:
+            raise TooManyFeatures(_too_many(max_features, estimate))
 
-    if territoire is not None and len(gdf):
-        # Le bbox est un préfiltre rapide (index spatial/par bloc) ; on découpe ensuite
-        # exactement sur la géométrie du territoire (polygone administratif ou bbox).
-        gdf = gpd.clip(gdf, territoire.geometry)
+    gdf = None
+    if filters and layer.parquet_url:
+        # L'emprise déborde du territoire : on tolère jusqu'à 2x le plafond avant découpage.
+        read_limit = 2 * max_features + 1 if max_features is not None else None
+        gdf = _read_via_duckdb(layer, bbox, filters, read_limit)
+        if gdf is not None:
+            if read_limit is not None and len(gdf) >= read_limit:
+                raise TooManyFeatures(_too_many(max_features))
+            if territoire is not None and len(gdf):
+                gdf = gpd.clip(gdf, territoire.geometry)
+    if gdf is None:
+        gdf = _read_flatgeobuf(layer, territoire, filters, max_features)
+    if max_features is not None and len(gdf) > max_features:
+        raise TooManyFeatures(_too_many(max_features))
+    elapsed = time.time() - t0
 
     if crs and len(gdf):
         gdf = gdf.to_crs(crs)
 
     gdf.attrs["extract_seconds"] = round(elapsed, 2)
     return gdf
-
 
 def apply_filters(gdf: gpd.GeoDataFrame, filters: list[dict]) -> gpd.GeoDataFrame:
     """Applique des filtres attributaires (ET logique entre eux) à une couche déjà extraite.

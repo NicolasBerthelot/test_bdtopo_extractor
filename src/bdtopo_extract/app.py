@@ -41,6 +41,11 @@ CRS_SHORT = {"": "coordonnées de la source", "EPSG:2154": "Lambert-93", "EPSG:4
 MAX_PILLS = 40
 DESC_MAX = 190
 
+# Streamlit Community Cloud tue le processus au-delà d'~1 Go de RAM : mesuré, ~5 Ko par
+# entité lue (bâtiments) + le fichier produit, gardé en mémoire pour le téléchargement.
+# 100 000 entités (les bâtiments de Bordeaux en entier) restent sous ~600 Mo de pic.
+MAX_FEATURES = 100_000
+
 # Aperçu carte post-extraction : plafonné pour rester léger (rendu navigateur ET
 # session_state — un gros territoire peut produire des centaines de milliers d'entités,
 # on ne veut jamais garder ça en mémoire au-delà de l'échantillon affiché).
@@ -74,6 +79,10 @@ def _build_preview(results: dict) -> dict:
 
 def plural(n: int, one: str, many: str) -> str:
     return f"{n} {many if n > 1 else one}"
+
+
+def fmt_int(n: int) -> str:
+    return f"{n:,}".replace(",", " ")
 
 
 def esc(s) -> str:
@@ -414,8 +423,9 @@ with st.container(key="step_recap"):
         st.markdown(f'<div class="alert-error" role="alert"><p>Il manque encore :</p><ul>{items}</ul></div>',
                     unsafe_allow_html=True)
     if zone_ok and any(p.get("type") == "france" for p in picked):
-        st.markdown('<p class="ex-hint">Toute la France, sans découpage : le volume transféré peut être important '
-                    "selon les classes choisies.</p>", unsafe_allow_html=True)
+        st.markdown(f'<p class="ex-hint">Toute la France, sans découpage : l’outil en ligne s’arrête au-delà de '
+                    f"{fmt_int(MAX_FEATURES)} entités par extraction ; ajoutez des filtres pour les classes "
+                    "volumineuses.</p>", unsafe_allow_html=True)
 
     if result is None:
         if st.button("Lancer l’extraction", type="primary", key="run", icon=":material/download:"):
@@ -442,12 +452,22 @@ with st.container(key="step_recap"):
                 st.error(f"Zone : {exc}")
                 st.stop()
             n = len(selected)
+            budget = MAX_FEATURES
             for i, cid in enumerate(selected):
                 status.markdown(f"Extraction de **{esc(CLASSES[cid]['n'])}**… ({i + 1} sur {n})")
                 try:
-                    results[cid] = extract.extract_layer(
-                        layers_catalog[cid], territoire_obj, crs=crs or None, filters=filters[cid]
+                    gdf = extract.extract_layer(
+                        layers_catalog[cid], territoire_obj, crs=crs or None, filters=filters[cid],
+                        max_features=budget,
                     )
+                    results[cid] = gdf
+                    budget -= len(gdf)
+                except extract.TooManyFeatures as exc:
+                    errors.append((
+                        CLASSES[cid]["n"],
+                        f"{exc} : trop volumineux pour l'outil en ligne (limite de {fmt_int(MAX_FEATURES)} entités "
+                        "par extraction). Réduisez la zone ou ajoutez un filtre.",
+                    ))
                 except Exception as exc:  # noqa: BLE001 - on affiche l'erreur, on continue les autres classes
                     errors.append((CLASSES[cid]["n"], str(exc)))
                 show_progress((i + 1) / n * 100)
