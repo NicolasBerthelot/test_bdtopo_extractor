@@ -1,16 +1,13 @@
-"""Carte interactive (folium) pour visualiser/dessiner la sélection territoriale,
-et pour prévisualiser un résultat d'extraction avant téléchargement."""
+"""Carte folium de prévisualisation d'un résultat d'extraction avant téléchargement.
+(La sélection de zone, elle, passe par le composant `zone_picker`.)"""
 from __future__ import annotations
 
 import json
 
 import folium
-from folium.plugins import Draw
-from shapely.geometry import mapping
 from streamlit_folium import st_folium
 
-# Palette qualitative (une couleur par couche affichée dans l'aperçu d'extraction) —
-# distincte de THEME_STYLE (app.py), qui colore par thème et non par couche individuelle.
+# Palette qualitative : une couleur par classe affichée dans l'aperçu d'extraction.
 PREVIEW_PALETTE = [
     "#000091", "#e1000f", "#00a95f", "#ff9575", "#6a6af4",
     "#c9191e", "#ffca00", "#8585f6", "#1212ff", "#a94645",
@@ -36,43 +33,6 @@ def _base_map() -> folium.Map:
         control=False,
     ).add_to(m)
     return m
-
-
-def render_territoire_map(territoire, key: str, fit_bounds: bool = True):
-    """Affiche la carte, avec le territoire résolu mis en surbrillance si présent.
-
-    fit_bounds=False garde le cadrage par défaut (France métropolitaine) plutôt que
-    de recadrer sur l'emprise du territoire — utile pour le contour "France entière"
-    par défaut, dont la bbox englobe aussi les DROM (vue mondiale peu lisible sinon).
-    """
-    m = _base_map()
-    if territoire is not None and territoire.geometry is not None:
-        folium.GeoJson(
-            mapping(territoire.geometry),
-            style_function=lambda _: {"color": "#e1000f", "weight": 2, "fillColor": "#e1000f", "fillOpacity": 0.15},
-        ).add_to(m)
-        if fit_bounds:
-            xmin, ymin, xmax, ymax = territoire.bbox
-            m.fit_bounds([[ymin, xmin], [ymax, xmax]])
-    return st_folium(m, height=420, use_container_width=True, key=key, returned_objects=[])
-
-
-def render_bbox_map(key: str):
-    """Carte avec outil de dessin (rectangle uniquement) pour définir une bbox."""
-    m = _base_map()
-    Draw(
-        export=False,
-        draw_options={
-            "rectangle": True,
-            "polygon": False,
-            "circle": False,
-            "marker": False,
-            "circlemarker": False,
-            "polyline": False,
-        },
-        edit_options={"edit": False, "remove": True},
-    ).add_to(m)
-    return st_folium(m, height=420, use_container_width=True, key=key, returned_objects=["last_active_drawing"])
 
 
 def render_extraction_preview(preview: dict, key: str):

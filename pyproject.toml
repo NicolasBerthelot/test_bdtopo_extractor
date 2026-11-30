@@ -10,10 +10,9 @@ dependencies = [
     "requests>=2.31",
     "beautifulsoup4>=4.12",
     "shapely>=2.0",
-    "streamlit>=1.38",
+    "streamlit>=1.62",
     "folium>=0.17",
     "streamlit-folium>=0.23",
-    "streamlit-searchbox>=0.1.15",
     "duckdb>=1.0",
 ]
 
@@ -28,4 +27,12 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-bdtopo_extract = ["data/*.json", "data/*.geojson"]
+bdtopo_extract = [
+    "data/*.json",
+    "data/icons/*.svg",
+    "zone_picker/frontend/*.html",
+    "zone_picker/frontend/*.js",
+    "zone_picker/frontend/*.css",
+    "zone_picker/frontend/data/*.json",
+    "zone_picker/frontend/data/communes/*.json",
+]
