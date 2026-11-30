@@ -26,7 +26,7 @@ THEMES = [
         "region",
     ]),
     ("bati", "Bâtiments, services et activités", [
-        "adresse_ban", "batiment", "cimetiere", "construction_lineaire", "construction_ponctuelle",
+        "adresse_ban", "batiment", "batiment_rnb_lien_bdtopo", "cimetiere", "construction_lineaire", "construction_ponctuelle",
         "construction_surfacique", "erp", "lien_adresse_vers_bdtopo", "pylone", "reservoir", "terrain_de_sport",
         "zone_d_activite_ou_d_interet", "zone_d_habitation",
     ]),

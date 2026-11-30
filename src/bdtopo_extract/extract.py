@@ -2,7 +2,10 @@
 sans jamais télécharger la couche France entière en local."""
 from __future__ import annotations
 
+import json
 import time
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import duckdb
@@ -76,28 +79,62 @@ def _polygon(rings) -> Polygon:
     return Polygon(_ring(rings[0]), [_ring(r) for r in rings[1:]])
 
 
-# GeoParquet IGN encode la géométrie en "GeoArrow" natif (listes/structs imbriqués),
-# pas en WKB — un constructeur shapely par type OGC, la nature du champ dépend de la
-# couche (déterminée une fois via pyogrio.read_info, cf. `_geoarrow_builder`).
+# Encodages GeoArrow natifs (listes/structs imbriqués) prévus par la spec GeoParquet,
+# en plus du WKB par défaut. L'édition BD Topo de mars 2026 les utilisait ; celle de
+# septembre 2026 est passée au WKB (colonne `geom`, bbox dans `bbox`).
 _GEOARROW_BUILDERS = {
-    "Point": lambda v: Point(_pt(v)),
-    "MultiPoint": lambda v: MultiPoint([_pt(p) for p in v]),
-    "LineString": lambda v: LineString(_ring(v)),
-    "MultiLineString": lambda v: MultiLineString([_ring(r) for r in v]),
-    "Polygon": _polygon,
-    "MultiPolygon": lambda v: MultiPolygon([_polygon(rings) for rings in v]),
+    "point": lambda v: Point(_pt(v)),
+    "multipoint": lambda v: MultiPoint([_pt(p) for p in v]),
+    "linestring": lambda v: LineString(_ring(v)),
+    "multilinestring": lambda v: MultiLineString([_ring(r) for r in v]),
+    "polygon": _polygon,
+    "multipolygon": lambda v: MultiPolygon([_polygon(rings) for rings in v]),
 }
 
 
-def _geoarrow_builder(geometry_type: str):
-    normalized = geometry_type.replace("3D ", "").replace(" Z", "").strip()
-    builder = _GEOARROW_BUILDERS.get(normalized)
-    if builder is None:
-        raise ValueError(f"Type de géométrie non géré pour la lecture GeoParquet : {geometry_type!r}")
-    return builder
+def _quote_ident(name: str) -> str:
+    return '"' + name.replace('"', '""') + '"'
 
 
-def _read_via_duckdb(layer: catalog.LayerSource, bbox: tuple[float, float, float, float] | None, filters: list[dict]) -> gpd.GeoDataFrame:
+@dataclass(frozen=True)
+class _GeoParquetLayout:
+    geometry: str  # nom de la colonne géométrie principale
+    encoding: str  # "WKB" ou un encodage GeoArrow (point, polygon, ...)
+    geometry_is_native: bool  # DuckDB l'expose en type GEOMETRY (plutôt que BLOB / struct)
+    bbox: dict[str, list[str]]  # colonne de couverture : {"xmin": ["bbox", "xmin"], ...}
+
+
+@lru_cache(maxsize=None)
+def _geoparquet_layout(url: str) -> _GeoParquetLayout | None:
+    """Structure du fichier d'après ses métadonnées GeoParquet (clé « geo » du pied de
+    fichier). None si le fichier n'a pas de colonne bbox de couverture exploitable pour
+    élaguer les blocs par emprise : on passera alors par FlatGeobuf."""
+    cur = _duckdb_connection().cursor()
+    row = cur.execute(
+        f"SELECT decode(value) FROM parquet_kv_metadata({_sql_literal(url)}) WHERE decode(key) = 'geo'"
+    ).fetchone()
+    if row is None:
+        return None
+    geo = json.loads(row[0])
+    column = geo["primary_column"]
+    meta = geo["columns"][column]
+    covering = meta.get("covering", {}).get("bbox")
+    if not covering or not all(k in covering for k in ("xmin", "ymin", "xmax", "ymax")):
+        return None
+    col_type = cur.execute(
+        f"SELECT column_type FROM (DESCRIBE SELECT {_quote_ident(column)} FROM read_parquet({_sql_literal(url)}))"
+    ).fetchone()[0]
+    return _GeoParquetLayout(
+        geometry=column,
+        encoding=meta.get("encoding", "WKB"),
+        geometry_is_native=col_type.upper().startswith("GEOMETRY"),
+        bbox=covering,
+    )
+
+
+def _read_via_duckdb(
+    layer: catalog.LayerSource, bbox: tuple[float, float, float, float] | None, filters: list[dict]
+) -> gpd.GeoDataFrame | None:
     """Lecture filtrée (spatiale + attributaire) via DuckDB sur la variante GeoParquet.
 
     Contrairement à FlatGeobuf, GeoParquet stocke des statistiques par bloc de lignes
@@ -106,24 +143,51 @@ def _read_via_duckdb(layer: catalog.LayerSource, bbox: tuple[float, float, float
     Important : les valeurs doivent être injectées en litéraux SQL (échappés à la main,
     cf. _sql_literal), pas via des paramètres liés (`?`) — testé, les paramètres liés
     désactivent l'élagage par bloc de DuckDB sur ce type de requête (~15x plus lent).
+
+    Les noms de colonnes (géométrie, bbox) et l'encodage viennent des métadonnées du
+    fichier : ils ont changé d'une édition à l'autre. Renvoie None si le fichier ne
+    permet pas cette lecture (pas de bbox de couverture).
     """
+    layout = _geoparquet_layout(layer.parquet_url)
+    if layout is None:
+        return None
+
+    url = _sql_literal(layer.parquet_url)
+    cur = _duckdb_connection().cursor()
+    schema = {r[0] for r in cur.execute(f"DESCRIBE SELECT * FROM read_parquet({url})").fetchall()}
+
     clauses = []
     if bbox is not None:
         xmin, ymin, xmax, ymax = bbox
+        col = {k: ".".join(_quote_ident(p) for p in path) for k, path in layout.bbox.items()}
         clauses.append(
-            f"geometrie_bbox.xmin <= {xmax!r} AND geometrie_bbox.xmax >= {xmin!r} "
-            f"AND geometrie_bbox.ymin <= {ymax!r} AND geometrie_bbox.ymax >= {ymin!r}"
+            f"{col['xmin']} <= {xmax!r} AND {col['xmax']} >= {xmin!r} "
+            f"AND {col['ymin']} <= {ymax!r} AND {col['ymax']} >= {ymin!r}"
         )
-    clauses.extend(_filter_sql_clauses(filters))
+    # Un champ absent de cette édition est ignoré, comme dans apply_filters.
+    clauses.extend(_filter_sql_clauses([f for f in filters if f["field"] in schema]))
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
 
-    query = f"SELECT * EXCLUDE (\"geometrie_bbox\") FROM read_parquet('{layer.parquet_url}') {where_sql}"
-    df = _duckdb_connection().execute(query).fetchdf()
+    geom = _quote_ident(layout.geometry)
+    bbox_col = layout.bbox["xmin"][0]
+    excluded = ", ".join(_quote_ident(c) for c in (layout.geometry, bbox_col) if c in schema)
+    if layout.encoding.upper() == "WKB":
+        geom_sql = f"ST_AsWKB({geom})" if layout.geometry_is_native else geom
+    else:
+        geom_sql = geom
+    query = f"SELECT * EXCLUDE ({excluded}), {geom_sql} AS __geom FROM read_parquet({url}) {where_sql}"
+    df = cur.execute(query).fetchdf()
 
-    geometry_type = pyogrio.read_info(layer.vsi_path)["geometry_type"]
-    builder = _geoarrow_builder(geometry_type)
-    geoms = df.pop("geometrie").apply(builder)
-    return gpd.GeoDataFrame(df, geometry=gpd.GeoSeries(geoms, crs="EPSG:4326"))
+    raw = df.pop("__geom")
+    if layout.encoding.upper() == "WKB":
+        wkb = raw.map(lambda v: bytes(v) if v is not None else None)
+        geoms = gpd.GeoSeries.from_wkb(wkb, index=raw.index, crs="EPSG:4326")
+    else:
+        builder = _GEOARROW_BUILDERS.get(layout.encoding.lower())
+        if builder is None:
+            raise ValueError(f"Encodage GeoParquet non géré : {layout.encoding!r}")
+        geoms = gpd.GeoSeries(raw.apply(builder), crs="EPSG:4326")
+    return gpd.GeoDataFrame(df, geometry=geoms)
 
 
 def extract_layer(
@@ -145,9 +209,8 @@ def extract_layer(
     filters = filters or []
 
     t0 = time.time()
-    if filters and layer.parquet_url:
-        gdf = _read_via_duckdb(layer, bbox, filters)
-    else:
+    gdf = _read_via_duckdb(layer, bbox, filters) if filters and layer.parquet_url else None
+    if gdf is None:
         gdf = pyogrio.read_dataframe(layer.vsi_path, bbox=bbox)
         if filters:
             gdf = apply_filters(gdf, filters)

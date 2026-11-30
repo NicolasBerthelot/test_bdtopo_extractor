@@ -88,7 +88,9 @@ def _short(text: str, limit: int = DESC_MAX) -> str:
 
 
 def _edition_label(edition: str) -> str:
-    m = re.search(r"BDTOPO_(\d+)-(\d+).*_(\d{4})-(\d{2})-(\d{2})", edition or "")
+    # Le nom du dossier a changé selon les éditions (BDTOPO_3-5_TOUSTHEMES_… puis
+    # BDTOPO_TOUSTHEMES_3-5_…) : on ne s'appuie que sur la version et la date.
+    m = re.search(r"_(\d+)-(\d+)_.*_(\d{4})-(\d{2})-(\d{2})", edition or "")
     if not m:
         return edition or ""
     return f"BD Topo {m[1]}.{m[2]} — édition du {m[5]}/{m[4]}/{m[3]}"

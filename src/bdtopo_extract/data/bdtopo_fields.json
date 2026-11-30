@@ -654,7 +654,7 @@
         "Parking couvert",
         "Parking relais",
         "Parking souterrain",
-        "Parking touristique isolé",
+        "Parking touristique",
         "Parking vélo",
         "Plate-forme multimodale",
         "Port de commerce",
@@ -770,9 +770,7 @@
       "display_name": "Nature",
       "kind": "categorical",
       "values": [
-        "Itinéraire cyclable",
-        "Itinéraire de randonnée pédestre",
-        "Itinéraire équestre"
+        "Itinéraire cyclable"
       ]
     },
     {
@@ -1349,6 +1347,7 @@
         "Barcillonnette (05013)",
         "Barcillonnette (05013)",
         "Bas-Rhin",
+        "Belgique",
         "Berneuil-sur-Aisne (60064)",
         "Berneuil-sur-Aisne (60064)",
         "Bienville (60070)",
@@ -1367,6 +1366,7 @@
         "Brive-la-Gaillarde (19031)",
         "Brive-la-Gaillarde (19031)",
         "Brélès (29017)",
+        "Brésil",
         "Bréziers (05022)",
         "Bréziers (05022)",
         "Buissard (05025)",
@@ -1464,10 +1464,12 @@
         "DFCI_06",
         "DFCI_07",
         "DFCI_11",
+        "DFCI_12",
         "DFCI_13",
         "DFCI_24",
         "DFCI_26",
         "DFCI_2A",
+        "DFCI_2B",
         "DFCI_2B",
         "DFCI_30",
         "DFCI_33",
@@ -1515,6 +1517,7 @@
         "Doubs",
         "Drôme",
         "ESCOTA",
+        "Espagne",
         "Esparron (05049)",
         "Esparron (05049)",
         "Espinasses (05050)",
@@ -1582,6 +1585,7 @@
         "Irvillac (29086)",
         "Isère",
         "Isère",
+        "Italie",
         "Janville (60323)",
         "Janville (60323)",
         "Jarjayes (05068)",
@@ -1732,6 +1736,7 @@
         "Métropole Nice Côte d'Azur",
         "Métropole Rouen Normandie",
         "Métropole Toulon-Provence-Méditerranée",
+        "Métropole d'Aix-Marselle-Provence",
         "Métropole de Lyon",
         "Métropole de Lyon",
         "Métropole de Lyon",
@@ -1788,6 +1793,7 @@
         "Poligny (05104)",
         "Pont-de-Buis-lès-Quimerch (29302)",
         "Porspoder (29221)",
+        "Principauté d'Andorre",
         "Puy-de-Dôme",
         "Pyrénées-Atlantiques",
         "Pyrénées-Orientales",
@@ -1886,6 +1892,7 @@
         "Somme",
         "Sondersdorf (68312)",
         "Sondersdorf (68312)",
+        "Suisse",
         "Sytral",
         "Tallard (05170)",
         "Tallard (05170)",
@@ -2078,7 +2085,8 @@
         "Tyrolienne géante",
         "Télécabine, téléphérique",
         "Télésiège",
-        "Téléski"
+        "Téléski",
+        "Téléski nautique"
       ]
     },
     {
@@ -2852,7 +2860,6 @@
         "Collège spécialisé",
         "Collégiale",
         "Colombier",
-        "Colonie de vacances",
         "Commerce réparation véhicules",
         "Commissariat",
         "Commissariat central",
